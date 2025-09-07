@@ -45,7 +45,9 @@ _LOG.setLevel(logging.WARNING)
 
 DBG = False
 # DBG = True
-
+OPT=3
+GC=1
+LTO=1
 PRINT = False
 # PRINT = True
 
@@ -207,6 +209,27 @@ class Handler(server.ProjectAPIHandler):
                     help="Sets the value of ETISS_CPU_FREQ_HZ.",
                 ),
                 server.ProjectOption(
+                    "opt",
+                    optional=["generate_project", "build"],  # TODO: check
+                    type="int",
+                    default=OPT,
+                    help="Sets the value of OPTIMIZE.",
+                ),
+                server.ProjectOption(
+                    "lto",
+                    optional=["generate_project", "build"],  # TODO: check
+                    type="bool",
+                    default=LTO,
+                    help="Sets the value of LTO.",
+                ),
+                server.ProjectOption(
+                    "gc",
+                    optional=["generate_project", "build"],  # TODO: check
+                    type="bool",
+                    default=GC,
+                    help="Sets the value of GC.",
+                ),
+                server.ProjectOption(
                     "instr_trace",
                     optional=["open_transport"],
                     type="bool",
@@ -357,6 +380,12 @@ class Handler(server.ProjectAPIHandler):
         build_type = "Debug" if debug else "Release"
         cmake_args.append(f"-DCMAKE_BUILD_TYPE={build_type}")
         cpu_freq = options.get("cpu_freq", CPU_FREQ)
+        opt = options.get("opt", OPT)
+        gc = options.get("gc", GC)
+        lto = options.get("lto", LTO)
+        cmake_args.append(f"-DOPTIMIZE={opt}")
+        cmake_args.append(f"-DENABLE_GC={'ON' if str2bool(gc, True) else 'OFF'}")
+        cmake_args.append(f"-DENABLE_LTO={'ON' if str2bool(lto, True) else 'OFF'}")
         cmake_args.append(f"-DETISS_CPU_FREQ_HZ={cpu_freq}")
         cmake_args.append("-DTOOLCHAIN=" + options.get("toolchain", TOOLCHAIN))
         llvm_dir = options.get("llvm_dir", None)
@@ -367,7 +396,8 @@ class Handler(server.ProjectAPIHandler):
         cmake_args.append("-DRISCV_ABI=" + options.get("abi", ABI))
         cmake_args.append("-DRISCV_ELF_GCC_PREFIX=" + options.get("gcc_prefix", ""))
         cmake_args.append("-DRISCV_ELF_GCC_BASENAME=" + options.get("gcc_name", TRIPLE))
-        # print("cmake_args", cmake_args)
+        print("cmake_args", cmake_args)
+        input(">>>")
         if str2bool(options.get("quiet"), True):
             check_call(["cmake", "..", *cmake_args], cwd=build_dir, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
             check_call(["make", f"-j{NPROC}"], cwd=build_dir, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
