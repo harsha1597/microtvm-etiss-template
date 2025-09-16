@@ -17,8 +17,8 @@
 
 import fcntl
 import multiprocessing
-import atexit
-import os
+import atexit,uuid
+import os,traceback
 import signal
 
 # import sys
@@ -45,8 +45,8 @@ from tvm.micro.project_api import server
 _LOG = logging.getLogger(__name__)
 _LOG.setLevel(logging.WARNING)
 
-DBG = False
-# DBG = True
+# DBG = False
+DBG = True
 OPT=3
 GC=1
 LTO=1
@@ -80,6 +80,149 @@ TRIPLE = "riscv32-unknown-elf"
 TOOLCHAIN = "gcc"
 NPROC = multiprocessing.cpu_count()
 
+def parse_elf(path):
+    """Extract static memory usage details from ELF file by mapping each segment."""
+    from elftools.elf import elffile
+    # TODO: check if this is generic anough for multiple platforms (riscv, arm, x86)
+    # TODO: compare results with `riscv32-unknown-elf-size`
+    m = {}
+    m["rom_rodata"] = 0
+    m["rom_code"] = 0
+    m["rom_misc"] = 0
+    m["ram_data"] = 0
+    m["ram_zdata"] = 0
+
+    ignoreSections = [
+        "",
+        ".stack",
+        ".comment",
+        ".riscv.attributes",
+        ".strtab",
+        ".stabstr",
+        ".shstrtab",
+        ".symtab",
+        ".eh_frame",
+        ".stab",
+        ".heap",  # ?
+        # The following are x86 only:
+        ".interp",
+        ".dynsym",
+        ".dynstr",
+        ".dynamic",
+        ".got",
+        ".data.rel.ro",
+        # Espressif
+        ".flash.appdesc",
+        ".iram0.text_end",  # ?
+        # QEMU
+        ".htif",
+        # Zephyr
+        ".mcuboot_header",
+        ".metadata",
+        "ctors",
+        "initlevel",
+        "devices",
+        "device_handles",
+        "sw_isr_table",
+        "device_states",
+        ".mcuboot_header",
+        ".metadata",
+        "ctors",
+        "initlevel",
+        "devices",
+        "device_handles",
+        "sw_isr_table",
+        "device_states",
+        ".xt.prop",
+        ".xt.lit",
+        "k_heap_area",
+        "datas",
+        # Pulp
+        ".data_tiny_fc",
+        ".data_tiny_l1",
+        ".l1cluster_g",
+        ".heap_l2_shared",
+        ".Pulp_Chip.Info",
+        # ARM (corstone300)
+        ".ddr",
+        # cv32e40p
+        ".debugger_stack",
+        # ara
+        ".l2",
+        # vicuna (ram)
+        ".user_align",
+    ]
+    ignorePrefixes = [
+        ".gcc_except",
+        ".sdata2",
+        ".debug_",
+        # ARM only:
+        ".ARM",
+        # The following are x86 only:
+        ".note",
+        ".gnu",
+        ".rela",
+        ".plt",
+    ]
+    ignoreSuffixes = [
+        ".table",
+        "dummy",
+        "heap_start",
+        "rom_start",
+        ".info",
+    ]
+
+    with open(path, "rb") as f:
+        e = elffile.ELFFile(f)
+
+        for s in e.iter_sections():
+            if s.name.startswith(".text") or s.name.endswith(".text") or s.name == "text":
+                m["rom_code"] += s.data_size
+            elif s.name.startswith(".srodata"):
+                m["rom_rodata"] += s.data_size
+            elif s.name.startswith(".sdata"):
+                m["ram_data"] += s.data_size
+            elif s.name.endswith(".rodata") or s.name == "rodata":
+                m["rom_rodata"] += s.data_size
+            elif s.name in [
+                ".vectors",
+                "iram0.vectors",
+                ".iram0.vectors",
+                ".init_array",
+                ".fini_array",
+                ".fini",
+                ".init",
+                ".eh_frame",
+                ".eh_frame_hdr",
+            ]:
+                m["rom_misc"] += s.data_size
+            elif s.name.endswith(".data"):
+                m["ram_data"] += s.data_size
+            elif (
+                s.name == ".bss"
+                or s.name == "bss"
+                or s.name == ".sbss"
+                or s.name == ".shbss"
+                or s.name == ".bss.noinit"
+                or s.name.endswith(".bss")
+                or s.name.startswith(".bss")
+                or s.name.startswith(".sbss")
+                or s.name == "noinit"
+            ):
+                m["ram_zdata"] += s.data_size
+            elif s.name in ignoreSections:
+                pass
+            elif any(s.name.startswith(prefix) for prefix in ignorePrefixes):
+                pass
+            elif any(s.name.endswith(suffix) for suffix in ignoreSuffixes):
+                pass
+            elif s.data_size == 0:
+                pass  # No warning for empty sections
+            else:
+                _LOG.warning("ignored: %s / size: %d", s.name, s.data_size)
+
+    return m
+
 
 def str2bool(value, allow_none=False):
     if value is None:
@@ -101,7 +244,7 @@ class Handler(server.ProjectAPIHandler):
         super(Handler, self).__init__()
         self._proc = None
         if DBG:
-            self.elfdest = tempfile.mkstemp(dir="/tmp/elfs")[1]
+            self.elfdest = tempfile.mkstemp(dir="/nfs/TUEIEDAscratch/ge85zic/tmpproj")[1] 
             self.outputs = b""
 
     def server_info_query(self, tvm_version):
@@ -130,6 +273,13 @@ class Handler(server.ProjectAPIHandler):
                     type="bool",
                     default=False,
                     help="Build with debugging symbols and -O0",
+                ),
+                server.ProjectOption(
+                    "binary_dest",
+                    optional=["build"],
+                    type="str",
+                    default=os.path.join("/nfs/TUEIEDAscratch/ge85zic/tmpproj/",str(uuid.uuid4())) ,
+                    help="File path to copy the built binary to",
                 ),
                 server.ProjectOption(
                     "workspace_size_bytes",
@@ -235,6 +385,20 @@ class Handler(server.ProjectAPIHandler):
                     type="bool",
                     default=GC,
                     help="Sets the value of GC.",
+                ),
+                server.ProjectOption(
+                    "unroll_loops",
+                    optional=["generate_project", "build"],  # TODO: check
+                    type="string",
+                    default="auto",
+                    help="Sets the value of unroll loops.",
+                ),
+                server.ProjectOption(
+                    "inline_functions",
+                    optional=["generate_project", "build"],  # TODO: check
+                    type="string",
+                    default="auto",
+                    help="Sets the value of inline functions.",
                 ),
                 server.ProjectOption(
                     "instr_trace",
@@ -388,6 +552,7 @@ class Handler(server.ProjectAPIHandler):
         )
 
     def build(self, options):
+        
         build_dir = PROJECT_DIR / "build"
         build_dir.mkdir()
         cmake_args = []
@@ -398,7 +563,12 @@ class Handler(server.ProjectAPIHandler):
         opt = options.get("opt", OPT)
         gc = options.get("gc", GC)
         lto = options.get("lto", LTO)
+        unroll_loops = options.get("unroll_loops", "auto")
+        inline_functions = options.get("inline_functions", "auto")
+        bin_dest = options.get("binary_dest",os.path.join("/nfs/TUEIEDAscratch/ge85zic/tmpproj/",str(uuid.uuid4())))
         cmake_args.append(f"-DOPTIMIZE={opt}")
+        cmake_args.append(f"-DUNROLL_LOOPS={unroll_loops}")
+        cmake_args.append(f"-DINLINE_FUNCTIONS={inline_functions}")
         cmake_args.append(f"-DENABLE_GC={'ON' if str2bool(gc, True) else 'OFF'}")
         cmake_args.append(f"-DENABLE_LTO={'ON' if str2bool(lto, True) else 'OFF'}")
         cmake_args.append(f"-DETISS_CPU_FREQ_HZ={cpu_freq}")
@@ -411,8 +581,7 @@ class Handler(server.ProjectAPIHandler):
         cmake_args.append("-DRISCV_ABI=" + options.get("abi", ABI))
         cmake_args.append("-DRISCV_ELF_GCC_PREFIX=" + options.get("gcc_prefix", ""))
         cmake_args.append("-DRISCV_ELF_GCC_BASENAME=" + options.get("gcc_name", TRIPLE))
-        print("cmake_args", cmake_args)
-        input(">>>")
+        
         if str2bool(options.get("quiet"), True):
             check_call(
                 ["cmake", "..", *cmake_args], cwd=build_dir, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL
@@ -421,6 +590,12 @@ class Handler(server.ProjectAPIHandler):
         else:
             check_call(["cmake", "..", *cmake_args], cwd=build_dir)
             check_call(["make", f"-j{NPROC}"], cwd=build_dir)
+        # print("cmake_dir", build_dir)
+        shutil.copyfile(os.path.join(PROJECT_DIR, self.BUILD_TARGET), bin_dest)
+        # input(">>>")
+        
+
+        
 
     def flash(self, options):
         pass  # Flashing does nothing on host.
@@ -441,8 +616,8 @@ class Handler(server.ProjectAPIHandler):
         args = []
         etiss_script = options.get("etiss_script")
         assert etiss_script is not None
-        if DBG:
-            shutil.copyfile(os.path.join(PROJECT_DIR, self.BUILD_TARGET), self.elfdest)
+        # if DBG:
+        #     shutil.copyfile(os.path.join(PROJECT_DIR, self.BUILD_TARGET), self.elfdest)
         args.append(etiss_script)
         args.append(self.BUILD_TARGET)
         args.extend(options.get("etiss_args", []))
@@ -471,6 +646,7 @@ class Handler(server.ProjectAPIHandler):
         self._set_nonblock(self._proc.stdin.fileno())
         self._set_nonblock(self._proc.stdout.fileno())
         # while True:
+
         #     self.read_transport(1000, 10.0)
         #     time.sleep(1)
         # input("?")
@@ -484,10 +660,10 @@ class Handler(server.ProjectAPIHandler):
     def close_transport(self):
         if PRINT:
             print("close_transport")
-        if DBG:
-            outfile = str(self.elfdest) + ".out"
-            with open(outfile, "wb") as f:
-                f.write(self.outputs)
+        # if DBG:
+        #     outfile = str(self.elfdest) + ".out"
+        #     with open(outfile, "wb") as f:
+        #         f.write(self.outputs)
         if self._proc is not None:
             proc = self._proc
             pgrp = os.getpgid(proc.pid)

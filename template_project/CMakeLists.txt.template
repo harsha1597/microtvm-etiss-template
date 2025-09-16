@@ -20,9 +20,47 @@
 cmake_minimum_required(VERSION 3.18)
 set(CMAKE_CXX_STANDARD 11)
 
+SET(ENABLE_LTO
+    OFF
+    CACHE BOOL "Whether to enable link-time optimization."
+)
+
+SET(ENABLE_GC
+    ON
+    CACHE BOOL "Whether to enable garbage collection to eliminate unused code."
+)
+SET(UNROLL_LOOPS
+    "AUTO"
+    CACHE STRING "Specify loop unrolling behavior."
+)
+SET_PROPERTY(CACHE UNROLL_LOOPS PROPERTY STRINGS AUTO ON OFF)
+SET(INLINE_FUNCTIONS
+    "AUTO"
+    CACHE STRING "Specify function inlining behavior."
+)
+SET_PROPERTY(CACHE INLINE_FUNCTIONS PROPERTY STRINGS AUTO ON OFF)
+
 set(OPTIMIZE 3 CACHE STRING "Optimization level (1,2,3,s)")
 set(CMAKE_C_FLAGS_RELEASE "-O${OPTIMIZE} -DNDEBUG" CACHE STRING "" FORCE)
 set(CMAKE_CXX_FLAGS_RELEASE "-O${OPTIMIZE} -DNDEBUG" CACHE STRING "" FORCE)
+
+
+IF(ENABLE_GC)
+    SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -ffunction-sections -fdata-sections")
+    SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -ffunction-sections -fdata-sections")
+    SET(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -Xlinker --gc-sections")
+ENDIF()
+IF(ENABLE_LTO)
+     SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -flto")
+     SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -flto")
+    #SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -flto=thin")
+    #SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -flto=thin")
+    IF(TOOLCHAIN STREQUAL "gcc")
+        SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -ffat-lto-objects")
+        SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -ffat-lto-objects")
+    ENDIF()
+    # SET(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -Xlinker -flto")
+ENDIF()
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
@@ -158,6 +196,16 @@ CONFIGURE_FILE(${CMAKE_CURRENT_LIST_DIR}/cmake/etiss/etiss.ld.in etiss.ld @ONLY)
 ADD_DEPENDENCIES(main etiss_crt0)
 SET(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${ETISS_LDFLAGS} -march=${RISCV_ARCH} -mabi=${RISCV_ABI} -Xlinker -Map=linker.map -Xlinker --cref")
 TARGET_LINK_LIBRARIES(main PRIVATE etiss_crt0)
+
+
+
 IF(${TOOLCHAIN} STREQUAL "llvm")
     TARGET_LINK_LIBRARIES(main PRIVATE c semihost gcc stdc++)
 ENDIF()
+
+#add_custom_command(TARGET main POST_BUILD
+#    COMMAND ${TC_PREFIX}readelf -a $<TARGET_FILE:main> > $<TARGET_FILE_DIR:main>/main.elfinfo
+#    COMMAND ${TC_PREFIX}objdump -D -S $<TARGET_FILE:main> > $<TARGET_FILE_DIR:main>/main.disasm
+#    COMMENT "Generating ELF info and disassembly for main"
+#)
+
